@@ -11,16 +11,18 @@ use clap::Parser;
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use serde_json::json;
+use serde_json::value::RawValue;
 use std::cmp;
 
-/// Returns the timestamp and duration of an event in whole microseconds.
+/// Writes microseconds with the nanoseconds as a fraction.
 ///
-/// Rounds the start and end instead of the start and duration: otherwise an
-/// event can end before its children do.
-fn to_micros(start: Duration, end: Duration) -> (u64, u64) {
-    let start = start.as_micros() as u64;
-    let end = end.as_micros() as u64;
-    (start, end - start)
+/// This doesn't go through an `f64` as that cannot represent nanoseconds since the
+/// Unix epoch.
+fn as_micros<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    let nanos = d.as_nanos();
+    RawValue::from_string(format!("{}.{:03}", nanos / 1_000, nanos % 1_000))
+        .unwrap()
+        .serialize(s)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
@@ -36,10 +38,10 @@ struct Event {
     category: String,
     #[serde(rename = "ph")]
     event_type: EventType,
-    #[serde(rename = "ts")]
-    timestamp: u64,
-    #[serde(rename = "dur")]
-    duration: u64,
+    #[serde(rename = "ts", serialize_with = "as_micros")]
+    timestamp: Duration,
+    #[serde(rename = "dur", serialize_with = "as_micros")]
+    duration: Duration,
     #[serde(rename = "pid")]
     process_id: u32,
     #[serde(rename = "tid")]
@@ -167,13 +169,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             let full_event = data.to_full_event(&event);
-            let start = event.start().unwrap().duration_since(UNIX_EPOCH).unwrap();
-            let (timestamp, duration) = to_micros(start, start + duration);
             let crox_event = Event {
                 name: full_event.label.clone().into_owned(),
                 category: full_event.event_kind.clone().into_owned(),
                 event_type: EventType::Complete,
-                timestamp,
+                timestamp: event.start().unwrap().duration_since(UNIX_EPOCH).unwrap(),
                 duration,
                 process_id: data.metadata().process_id,
                 thread_id: *thread_to_collapsed_thread
@@ -256,10 +256,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn children_do_not_end_after_parents() {
-        let micros = |start, end| to_micros(Duration::from_nanos(start), Duration::from_nanos(end));
+    fn keeps_nanoseconds() {
+        let micros = |nanos| {
+            let mut out = Vec::new();
+            let mut s = serde_json::Serializer::new(&mut out);
+            as_micros(&Duration::from_nanos(nanos), &mut s).unwrap();
+            String::from_utf8(out).unwrap()
+        };
 
-        assert_eq!(micros(1_900, 5_200), (1, 4));
-        assert_eq!(micros(3_000, 5_100), (3, 2));
+        assert_eq!(micros(1_797_598_218_263_750_123), "1797598218263750.123");
+        assert_eq!(micros(5_001), "5.001");
+        assert_eq!(micros(0), "0.000");
     }
 }
