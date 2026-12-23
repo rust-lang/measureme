@@ -13,9 +13,14 @@ use serde::{Serialize, Serializer};
 use serde_json::json;
 use std::cmp;
 
-fn as_micros<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
-    let v = (d.as_secs() * 1_000_000) + (d.subsec_nanos() as u64 / 1_000);
-    s.serialize_u64(v)
+/// Returns the timestamp and duration of an event in whole microseconds.
+///
+/// Rounds the start and end instead of the start and duration: otherwise an
+/// event can end before its children do.
+fn to_micros(start: Duration, end: Duration) -> (u64, u64) {
+    let start = start.as_micros() as u64;
+    let end = end.as_micros() as u64;
+    (start, end - start)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
@@ -31,10 +36,10 @@ struct Event {
     category: String,
     #[serde(rename = "ph")]
     event_type: EventType,
-    #[serde(rename = "ts", serialize_with = "as_micros")]
-    timestamp: Duration,
-    #[serde(rename = "dur", serialize_with = "as_micros")]
-    duration: Duration,
+    #[serde(rename = "ts")]
+    timestamp: u64,
+    #[serde(rename = "dur")]
+    duration: u64,
     #[serde(rename = "pid")]
     process_id: u32,
     #[serde(rename = "tid")]
@@ -151,7 +156,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         // Chrome does not seem to like how many QueryCacheHit events we generate
         // only handle Interval events for now
-        for event in data.iter().filter(|e| e.payload.is_interval()) {
+        //
+        // Events are recorded when they finish, so go backwards to write parents before
+        // their children. Viewers rely on this if both have the same start and duration.
+        for event in data.iter().rev().filter(|e| e.payload.is_interval()) {
             let duration = event.duration().unwrap();
             if let Some(minimum_duration) = opt.minimum_duration {
                 if duration.as_micros() < minimum_duration {
@@ -159,11 +167,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
             let full_event = data.to_full_event(&event);
+            let start = event.start().unwrap().duration_since(UNIX_EPOCH).unwrap();
+            let (timestamp, duration) = to_micros(start, start + duration);
             let crox_event = Event {
                 name: full_event.label.clone().into_owned(),
                 category: full_event.event_kind.clone().into_owned(),
                 event_type: EventType::Complete,
-                timestamp: event.start().unwrap().duration_since(UNIX_EPOCH).unwrap(),
+                timestamp,
                 duration,
                 process_id: data.metadata().process_id,
                 thread_id: *thread_to_collapsed_thread
@@ -238,5 +248,18 @@ fn timestamp_to_min_max(timestamp: Timestamp) -> (SystemTime, SystemTime) {
             // choke on invalid data here.
             (cmp::min(start, end), cmp::max(start, end))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn children_do_not_end_after_parents() {
+        let micros = |start, end| to_micros(Duration::from_nanos(start), Duration::from_nanos(end));
+
+        assert_eq!(micros(1_900, 5_200), (1, 4));
+        assert_eq!(micros(3_000, 5_100), (3, 2));
     }
 }
