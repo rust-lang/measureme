@@ -11,11 +11,18 @@ use clap::Parser;
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use serde_json::json;
+use serde_json::value::RawValue;
 use std::cmp;
 
+/// Writes microseconds with the nanoseconds as a fraction.
+///
+/// This doesn't go through an `f64` as that cannot represent nanoseconds since the
+/// Unix epoch.
 fn as_micros<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
-    let v = (d.as_secs() * 1_000_000) + (d.subsec_nanos() as u64 / 1_000);
-    s.serialize_u64(v)
+    let nanos = d.as_nanos();
+    RawValue::from_string(format!("{}.{:03}", nanos / 1_000, nanos % 1_000))
+        .unwrap()
+        .serialize(s)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize)]
@@ -151,7 +158,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         // Chrome does not seem to like how many QueryCacheHit events we generate
         // only handle Interval events for now
-        for event in data.iter().filter(|e| e.payload.is_interval()) {
+        //
+        // Events are recorded when they finish, so go backwards to write parents before
+        // their children. Viewers rely on this if both have the same start and duration.
+        for event in data.iter().rev().filter(|e| e.payload.is_interval()) {
             let duration = event.duration().unwrap();
             if let Some(minimum_duration) = opt.minimum_duration {
                 if duration.as_micros() < minimum_duration {
@@ -238,5 +248,24 @@ fn timestamp_to_min_max(timestamp: Timestamp) -> (SystemTime, SystemTime) {
             // choke on invalid data here.
             (cmp::min(start, end), cmp::max(start, end))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_nanoseconds() {
+        let micros = |nanos| {
+            let mut out = Vec::new();
+            let mut s = serde_json::Serializer::new(&mut out);
+            as_micros(&Duration::from_nanos(nanos), &mut s).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(micros(1_797_598_218_263_750_123), "1797598218263750.123");
+        assert_eq!(micros(5_001), "5.001");
+        assert_eq!(micros(0), "0.000");
     }
 }
